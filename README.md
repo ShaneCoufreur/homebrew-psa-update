@@ -62,8 +62,9 @@ winget installs the Microsoft Visual C++ Redistributable as a dependency when it
 **WSL:** the Linux formula works in WSL2 (Ubuntu 24.04 or newer), but on Windows use winget:
 it runs natively and detects USB drives directly.
 
-Only the latest psa-update release is available here. Older versions can be downloaded
-from the [releases page](https://github.com/zeld/psa-update/releases).
+Homebrew only offers the latest psa-update release. winget usually keeps some earlier
+versions as well (`winget install zeld.psa-update --version <version>`). Any version can be
+downloaded from the [releases page](https://github.com/zeld/psa-update/releases).
 
 ## How updates work
 
