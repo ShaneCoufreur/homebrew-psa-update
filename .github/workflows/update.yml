@@ -1,0 +1,126 @@
+name: update
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: update-formula
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.bump.outputs.changed }}
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      # A queued run's github.sha predates the previous run's push: check out the branch tip instead.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Bump formula to the latest upstream release
+        id: bump
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: zeld/psa-update
+        run: |
+          set -euo pipefail
+          formula=Formula/psa-update.rb
+          summary() { echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+
+          latest="$(gh release view -R "$UPSTREAM" --json tagName -q .tagName)"
+          current="$(bash scripts/current-version.sh "$formula")"
+          echo "version=$latest" >> "$GITHUB_OUTPUT"
+          echo "current: $current, latest upstream: $latest"
+
+          highest="$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n1)"
+          if [ "$latest" = "$current" ] || [ "$highest" = "$current" ]; then
+            echo "up-to-date"
+            summary "Up-to-date: formula at $current (latest upstream: $latest)."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Upstream publishes the release before its build jobs upload the assets.
+          shas=()
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+            asset="psa-update-$latest-$target.tar.gz.sha256"
+            gh release download "$latest" -R "$UPSTREAM" -D shas -p "$asset" || true
+            sha=""
+            if [ -s "shas/$asset" ]; then
+              sha="$(cut -d' ' -f1 "shas/$asset" | head -n1 | tr -d '\r')"
+            fi
+            if [ -z "$sha" ]; then
+              echo "::notice::assets for $latest not published yet ($asset missing); will retry on the next run"
+              summary "Assets for $latest not published yet ($asset missing); retrying on the next run."
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            shas+=("$sha")
+          done
+
+          bash scripts/bump.sh "$formula" "$latest" "${shas[@]}"
+
+          if git diff --quiet -- "$formula"; then
+            summary "No change to the formula for $latest."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            git diff -- "$formula"
+            summary "Bumped $current → $latest; committed only if verify passes on all runners."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload bumped formula
+        if: steps.bump.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: formula
+          path: Formula/psa-update.rb
+          if-no-files-found: error
+          overwrite: true
+
+  verify:
+    needs: bump
+    if: needs.bump.outputs.changed == 'true'
+    uses: ./.github/workflows/test.yml
+    with:
+      formula_artifact: formula
+
+  commit:
+    needs: [bump, verify]
+    if: needs.bump.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Use verified formula
+        uses: actions/download-artifact@v4
+        with:
+          name: formula
+          path: Formula
+
+      - name: Commit and push
+        env:
+          VERSION: ${{ needs.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- Formula/psa-update.rb; then
+            echo "formula already at $VERSION, nothing to commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/psa-update.rb
+          git commit -m "psa-update $VERSION"
+          git push
+          echo "Committed psa-update $VERSION ($(git rev-parse --short HEAD))." >> "$GITHUB_STEP_SUMMARY"

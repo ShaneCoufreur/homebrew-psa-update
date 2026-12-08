@@ -1,0 +1,97 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      formula_artifact:
+        description: "Name of an artifact holding psa-update.rb to test instead of the checked-in formula"
+        type: string
+        required: false
+        default: ""
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bump script tests
+        run: bash tests/bump_test.sh
+      - name: winget script tests
+        run: |
+          bash tests/winget_initial_test.sh
+          bash tests/winget_update_test.sh
+
+  # Upstream ships only an x64 Windows build; check that it runs under x64 emulation on
+  # Windows 11 ARM64 (what winget installs there). Not part of the Homebrew bump verification.
+  windows-arm64:
+    if: inputs.formula_artifact == ''
+    runs-on: windows-11-arm
+    steps:
+      - name: Run the latest upstream x64 build under emulation
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = (Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture
+          if ($arch -ne 12) { throw "not an ARM64 machine (Win32_Processor.Architecture = $arch)" }
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $v = (Invoke-RestMethod -Headers $headers 'https://api.github.com/repos/zeld/psa-update/releases/latest').tag_name
+          $name = "psa-update-$v-x86_64-pc-windows-msvc"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/zeld/psa-update/releases/download/$v/$name.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          $out = & (Join-Path $env:RUNNER_TEMP "$name\psa-update.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "psa-update.exe exited with $LASTEXITCODE" }
+          if ("$out" -notmatch [regex]::Escape($v)) { throw "unexpected --version output: $out" }
+          $msg = "OK: '$out' runs on Windows ARM64 (x64 emulation)"
+          $msg
+          "### Windows ARM64`n$msg" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+  formula:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use formula from artifact
+        if: inputs.formula_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.formula_artifact }}
+          path: Formula
+
+      - name: Set up Homebrew on Linux
+        if: runner.os == 'Linux'
+        run: echo "/home/linuxbrew/.linuxbrew/bin" >> "$GITHUB_PATH"
+
+      - name: Install formula into a local tap
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew tap-new --no-git local/psa-update
+          cp Formula/psa-update.rb "$(brew --repository local/psa-update)/Formula/"
+          brew install local/psa-update/psa-update
+
+      # brew tap loads the formula for every OS/arch and refuses the whole tap if one fails.
+      - name: Load on all platforms
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew trust local/psa-update 2>/dev/null || true
+          out="$(brew readall --os=all --arch=all local/psa-update 2>&1)" && rc=0 || rc=$?
+          echo "$out"
+          if grep -q "not trusted" <<<"$out"; then exit 1; fi
+          exit "$rc"
+
+      - name: Test
+        run: brew test local/psa-update/psa-update
+
+      - name: Audit
+        run: brew audit --formula local/psa-update/psa-update

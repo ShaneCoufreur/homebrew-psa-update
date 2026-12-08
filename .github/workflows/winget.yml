@@ -1,0 +1,62 @@
+name: winget
+
+on:
+  schedule:
+    - cron: "47 5 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Submit even if a PR for this version already exists (e.g. after a rejected PR)"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Run komac without submitting; manifests are uploaded as an artifact"
+        type: boolean
+        default: false
+
+concurrency:
+  group: winget-update
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Bump only when a run fails on komac itself (e.g. a new manifest schema).
+  KOMAC_VERSION: "2.17.2"
+  KOMAC_SHA256: "198974d52405913c978d1f25809b6b1a5aff524e7a40678ff17c9ffb4c9967c5"
+
+jobs:
+  submit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install komac
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deb="komac_${KOMAC_VERSION}-1_amd64.deb"
+          gh release download "v${KOMAC_VERSION}" -R russellbanks/Komac -p "$deb" -D "$RUNNER_TEMP"
+          echo "${KOMAC_SHA256}  $RUNNER_TEMP/$deb" | sha256sum -c -
+          sudo dpkg -i "$RUNNER_TEMP/$deb"
+          komac --version
+
+      - name: Submit new version to winget-pkgs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          WINGET_FORCE: ${{ inputs.force }}
+          WINGET_DRY_RUN: ${{ inputs.dry_run }}
+          WINGET_OUT_DIR: ${{ runner.temp }}/winget-out
+        run: bash scripts/winget-update.sh
+
+      - name: Upload dry-run manifests
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: winget-manifests
+          path: ${{ runner.temp }}/winget-out
+          if-no-files-found: warn
+          overwrite: true
